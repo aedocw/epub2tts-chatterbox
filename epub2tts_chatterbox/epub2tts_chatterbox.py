@@ -161,7 +161,11 @@ def move_model_to_device(model, device):
     return model
 
 
-def wait_for_priority_process(model=None, script_path="/home/doc/repos/call-handling/check_missing_calls.py"):
+# Match the Python process only
+PRIORITY_SCRIPT = r"^([^ ]*/)?python3? ([^ ]*/)?check_missing_calls\.py"
+
+
+def wait_for_priority_process(model=None, script_pattern=PRIORITY_SCRIPT):
     """
     Pause generation while the call transcription script is running.
 
@@ -173,7 +177,7 @@ def wait_for_priority_process(model=None, script_path="/home/doc/repos/call-hand
     original_device = None
     try:
         while True:
-            result = subprocess.run(["pgrep", "-f", script_path], capture_output=True)
+            result = subprocess.run(["pgrep", "-f", script_pattern], capture_output=True)
             if result.returncode != 0:
                 break
 
@@ -186,7 +190,7 @@ def wait_for_priority_process(model=None, script_path="/home/doc/repos/call-hand
                     print(f"Could not move model to CPU: {e}")
                     original_device = None
 
-            print(f"Waiting for priority process ({script_path}) to finish...")
+            print("Waiting for call processing to finish...")
             time.sleep(30)
     finally:
         if original_device is not None:
