@@ -6,12 +6,14 @@ if sys.platform == 'darwin':
     os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
 import argparse
 import contextlib
+import gc
 import io
 import re
 import subprocess
 import time
 import torch
 import warnings
+from pathlib import Path
 import torchaudio as ta
 from tqdm import tqdm
 from chatterbox.tts import ChatterboxTTS
@@ -28,6 +30,9 @@ from epub2tts_chatterbox.epub_export import export
 warnings.filterwarnings("ignore")
 
 warnings.filterwarnings("ignore", module="ebooklib.epub")
+
+# Holds this machine's --yield-to default
+YIELD_FILE = Path.home() / ".config" / "epub2tts-chatterbox" / "yield-to"
 
 def ensure_punkt():
     try:
@@ -142,65 +147,51 @@ def append_silence(tempfile, duration=1200):
     # Save the combined audio back to file
     combined.export(tempfile, format="flac")
 
-def move_model_to_device(model, device):
-    """
-    Move a ChatterboxTTS model between devices.
-
-    ChatterboxTTS is not an nn.Module - it is a container holding three
-    submodules plus a device string that generate() uses to place its inputs -
-    so each piece has to be moved by hand.
-    """
-    model.t3.to(device)
-    model.s3gen.to(device)
-    model.ve.to(device)
-    if model.conds is not None:
-        model.conds.to(device)
-    model.device = device
+def unload_model(model):
+    """Drop the weights from GPU and system memory."""
+    model.t3 = model.s3gen = model.ve = model.conds = None
+    gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return model
 
 
-# Match the Python process only
-PRIORITY_SCRIPT = r"^([^ ]*/)?python3? ([^ ]*/)?check_missing_calls\.py"
+def reload_model(model):
+    """Load the weights back into the same object."""
+    fresh = ChatterboxTTS.from_pretrained(device=model.device)
+    vars(model).update(vars(fresh))
 
 
-def wait_for_priority_process(model=None, script_pattern=PRIORITY_SCRIPT):
-    """
-    Pause generation while the call transcription script is running.
-
-    The GPU is shared with that script and it needs several GB to transcribe,
-    so simply idling here is not enough - this process would keep its weights
-    resident and starve it. While waiting, the model is parked on the CPU and
-    its VRAM handed back, then restored once the priority process is done.
-    """
-    original_device = None
-    try:
-        while True:
-            result = subprocess.run(["pgrep", "-f", script_pattern], capture_output=True)
-            if result.returncode != 0:
-                break
-
-            if model is not None and original_device is None:
-                original_device = model.device
-                try:
-                    print("Priority process detected, moving model to CPU to free GPU memory...")
-                    move_model_to_device(model, "cpu")
-                except Exception as e:
-                    print(f"Could not move model to CPU: {e}")
-                    original_device = None
-
-            print("Waiting for call processing to finish...")
-            time.sleep(30)
-    finally:
-        if original_device is not None:
-            print(f"Priority process finished, moving model back to {original_device}...")
-            move_model_to_device(model, original_device)
+def default_yield():
+    return YIELD_FILE.read_text().strip() if YIELD_FILE.is_file() else ""
 
 
-def chatterbox_read(sentences, sample, filenames, model, exaggeration, cfg_weight, progress_bar=None):
+def script_running(script):
+    if not script:
+        return False
+    # Match the Python process only
+    pattern = rf"^([^ ]*/)?python[0-9.]* ([^ ]*/)?{re.escape(script)}( |$)"
+    result = subprocess.run(["pgrep", "-f", pattern], capture_output=True)
+    if result.returncode > 1:
+        raise RuntimeError(f"pgrep failed: {result.stderr.decode().strip()}")
+    return result.returncode == 0
+
+
+def wait_for_script(model, script):
+    """Unload the model while the script runs."""
+    if not script_running(script):
+        return
+    print(f"{script} started. Unloading the model.")
+    unload_model(model)
+    while script_running(script):
+        print(f"Waiting for {script} to finish.")
+        time.sleep(30)
+    print(f"{script} finished. Loading the model.")
+    reload_model(model)
+
+
+def chatterbox_read(sentences, sample, filenames, model, exaggeration, cfg_weight, progress_bar=None, yield_to=None):
     for i, sent in enumerate(sentences):
-        wait_for_priority_process(model)
+        wait_for_script(model, yield_to)
         clean_sent = conditional_sentence_case(sent.strip())
         max_attempts = 3
         # This "try 3 times" loop is probably not needed, actual failure was from a torch recursive error that was fixed
@@ -301,7 +292,7 @@ def combine_short_sentences(sentences, min_words=6, keep_threshold=8):
 
     return result
 
-def read_book(book_contents, sample, notitles, exaggeration, cfg_weight):
+def read_book(book_contents, sample, notitles, exaggeration, cfg_weight, yield_to=None):
     # Automatically detect the best available device
     if torch.cuda.is_available():
         device = "cuda"
@@ -310,6 +301,8 @@ def read_book(book_contents, sample, notitles, exaggeration, cfg_weight):
     else:
         device = "cpu"
     print(f"Attempting to use device: {device}")
+    if yield_to:
+        print(f"Yielding the GPU to {yield_to}.")
     model = ChatterboxTTS.from_pretrained(device=device)
 
     # Initialize timing and progress tracking
@@ -369,7 +362,7 @@ def read_book(book_contents, sample, notitles, exaggeration, cfg_weight):
                         filenames = [
                             "sntnc" + str(z) + ".wav" for z in range(len(sentences))
                         ]
-                        chatterbox_read(sentences, sample, filenames, model, exaggeration, cfg_weight, pbar)
+                        chatterbox_read(sentences, sample, filenames, model, exaggeration, cfg_weight, pbar, yield_to)
                         append_silence(filenames[-1], paragraphpause)
                         # combine sentences in paragraph
                         sorted_files = sorted(filenames, key=sort_key)
@@ -580,7 +573,15 @@ def main():
         help="Chapter naming method: auto (default, shows preview), toc, heading, class, or fallback",
     )
 
+    parser.add_argument(
+        "--yield-to",
+        metavar="SCRIPT",
+        default=default_yield(),
+        help="Free the GPU while this Python script runs (default: off)",
+    )
+
     args = parser.parse_args()
+    args.yield_to = Path(args.yield_to).name
     print(args)
 
     ensure_punkt()
@@ -599,7 +600,7 @@ def main():
         sample = args.sample
     else:
         sample = "none"
-    files = read_book(book_contents, sample, args.notitles, args.exaggeration, args.cfg_weight)
+    files = read_book(book_contents, sample, args.notitles, args.exaggeration, args.cfg_weight, args.yield_to)
     generate_metadata(files, book_author, book_title, chapter_titles)
     m4bfilename = make_m4b(files, args.sourcefile, sample)
     add_cover(args.cover, m4bfilename)

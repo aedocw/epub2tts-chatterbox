@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Try [epub2tts-breeze](https://github.com/aedocw/epub2tts-breeze) instead.** It produces significantly higher quality audiobooks and is much faster. It requires Linux and an NVIDIA GPU with 12 GB of memory.
+
 > epub2tts-chatterbox is a free and open source python app to easily create a full-featured audiobook from an epub or text file using realistic voice-cloning text-to-speech by [Chatterbox](https://github.com/resemble-ai/chatterbox). CUDA compatible GPU is required, or Apple silicon.
 
 ## 🚀 Features
@@ -33,6 +36,7 @@
 * `--sample SampleAudioFile` - Speaker sample to use (example: george.wav)
 * `--cover image.[jpg|png]` - Image to use for cover
 * `--notitles` - Do not read chapter titles when creating audiobook
+* `--yield-to SCRIPT` - Free the GPU while this Python script runs (default: off). To turn this on for every run, put the script name in `~/.config/epub2tts-chatterbox/yield-to`. Use `--yield-to ""` to turn it off for one run
 
 ## Deactivate virtual environment
 `deactivate`
